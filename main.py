@@ -281,7 +281,8 @@ def main() -> None:
         MessageHandler(
             (filters.TEXT | filters.CAPTION) & ~filters.COMMAND,
             scan_message,
-        )
+        ),
+        group=1,
     )
 
     print("TRON 群组地址监控机器人启动成功！")
