@@ -1,4 +1,5 @@
 import os
+import asyncio
 import re
 import sqlite3
 import hashlib
@@ -284,6 +285,11 @@ def main() -> None:
     )
 
     print("TRON 群组地址监控机器人启动成功！")
+    # Python 3.14 no longer creates a default event loop automatically.
+    try:
+        asyncio.get_event_loop()
+    except RuntimeError:
+        asyncio.set_event_loop(asyncio.new_event_loop())
     app.run_polling()
 
 
