@@ -16,6 +16,7 @@ from telegram import Update
 from telegram.ext import (
     Application,
     CommandHandler,
+    ChatMemberHandler,
     MessageHandler,
     ContextTypes,
     filters,
