@@ -4,6 +4,9 @@ import re
 import sqlite3
 import hashlib
 import logging
+import json
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 
 import base58
@@ -21,7 +24,7 @@ load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 DB_FILE = "wallet_monitor.db"
-OKX_C2C_URL = "https://www.okx.com/zh-hans/p2p-markets/cny/buy-usdt"
+OKX_C2C_API = "https://www.okx.com/v3/c2c/tradingOrders/books"
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -145,7 +148,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "钱包地址监控机器人已启动。\n\n"
         "自动检测群组消息中的 TRON 地址。\n"
         "/stats - 查看本群地址统计\n"
-        "uu - 打开欧易 C2C 人民币购买 USDT 页面"
+        "/uu - 查询欧易 C2C 买入 USDT 最低价前10档"
     )
 
 
@@ -190,17 +193,98 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await message.reply_text("\n".join(lines))
 
 
+def fetch_okx_ads():
+    """Fetch public OKX C2C sell ads (the seller's sell = our USDT buy)."""
+    params = {
+        "t": str(int(datetime.now().timestamp() * 1000)),
+        "quoteCurrency": "CNY",
+        "baseCurrency": "USDT",
+        "side": "sell",
+        # paymentMethod intentionally omitted: do not restrict payment methods.
+        "userType": "all",
+        "showTrade": "false",
+        "showFollow": "false",
+        "showAlreadyTraded": "false",
+        "isAbleFilter": "false",
+        "receivingAds": "false",
+        "urlId": "0",
+    }
+    url = OKX_C2C_API + "?" + urllib.parse.urlencode(params)
+    request = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/json",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/132.0.0.0 Safari/537.36"
+            ),
+            "Referer": "https://www.okx.com/zh-hans/p2p-markets/cny/buy-usdt",
+            "X-Locale": "zh_CN",
+            "Platform": "web",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=15) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+
+    if str(payload.get("code")) != "0":
+        raise RuntimeError(
+            f"OKX接口返回异常：code={payload.get('code')}，"
+            f"msg={payload.get('msg', '')}"
+        )
+
+    data = payload.get("data") or {}
+    ads = data.get("sell") if isinstance(data, dict) else data
+    if not isinstance(ads, list):
+        raise RuntimeError("OKX接口返回格式与预期不符，未找到卖单列表。")
+
+    rows = []
+    for ad in ads:
+        try:
+            price = float(ad.get("price"))
+            merchant = str(ad.get("nickName") or ad.get("merchantName") or "未提供商家名")
+            if price > 0:
+                rows.append((price, merchant))
+        except (TypeError, ValueError):
+            continue
+
+    rows.sort(key=lambda item: item[0])
+    return rows[:10]
+
+
 async def okx_c2c(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     if not message:
         return
 
-    await message.reply_text(
-        "欧易 OKX C2C｜人民币购买 USDT\n"
-        "请点击官方页面查看实时商家报价：\n"
-        f"{OKX_C2C_URL}\n\n"
-        "当前机器人没有接入经授权的实时报价接口，因此不会编造商家名称或价格。"
-    )
+    await message.reply_text("正在获取欧易 C2C 最新报价，请稍候……")
+    try:
+        rows = await asyncio.to_thread(fetch_okx_ads)
+        if not rows:
+            await message.reply_text("欧易接口暂时没有返回可展示的商家报价。")
+            return
+
+        lines = [
+            "🟢 欧易 OKX C2C｜买入 USDT",
+            "法币：CNY｜支付方式：不限",
+            "按单价从低到高排列（前10档）",
+            "",
+        ]
+        for index, (price, merchant) in enumerate(rows, start=1):
+            lines.append(f"{index}. {merchant}｜¥{price:.4f}")
+
+        lines.append("")
+        lines.append(
+            "说明：报价来自本次接口查询；实际成交价格及商家可见性以欧易页面为准。"
+        )
+        await message.reply_text("\n".join(lines))
+    except Exception as exc:
+        logger.exception("获取 OKX C2C 报价失败")
+        await message.reply_text(
+            "❌ 本次获取欧易报价失败，未使用旧数据代替。\n"
+            f"原因：{str(exc)[:300]}"
+        )
 
 
 async def scan_message(
