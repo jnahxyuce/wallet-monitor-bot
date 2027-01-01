@@ -8,6 +8,7 @@ import json
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 import base58
 from dotenv import load_dotenv
@@ -265,19 +266,17 @@ async def okx_c2c(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await message.reply_text("欧易接口暂时没有返回可展示的商家报价。")
             return
 
+        beijing_time = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M:%S")
         lines = [
+            f"🕒 北京时间：{beijing_time}",
             "🟢 欧易 OKX C2C｜买入 USDT",
             "法币：CNY｜支付方式：不限",
             "按单价从低到高排列（前10档）",
             "",
         ]
         for index, (price, merchant) in enumerate(rows, start=1):
-            lines.append(f"{index}. {merchant}｜¥{price:.4f}")
+            lines.append(f"{index}. {merchant}｜¥{price:.2f}")
 
-        lines.append("")
-        lines.append(
-            "说明：报价来自本次接口查询；实际成交价格及商家可见性以欧易页面为准。"
-        )
         await message.reply_text("\n".join(lines))
     except Exception as exc:
         logger.exception("获取 OKX C2C 报价失败")
