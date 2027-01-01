@@ -8,6 +8,7 @@ import json
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 import base58
@@ -89,6 +90,12 @@ def init_db() -> None:
             ON address_events (group_id, address)
         """)
         db.execute("""
+            CREATE TABLE IF NOT EXISTS wallet_config (
+                config_key TEXT PRIMARY KEY,
+                config_value TEXT NOT NULL
+            )
+        """)
+        db.execute("""
             CREATE TABLE IF NOT EXISTS bot_groups (
                 group_id INTEGER PRIMARY KEY,
                 title TEXT NOT NULL,
@@ -157,6 +164,165 @@ def record_address(
     return count, is_first
 
 
+def save_wallet_address(address: str) -> None:
+    """Store the bot's single administrator-managed TRC20 wallet address."""
+    with sqlite3.connect(DB_FILE) as db:
+        db.execute(
+            "INSERT INTO wallet_config (config_key, config_value) VALUES ('trc20_address', ?) "
+            "ON CONFLICT(config_key) DO UPDATE SET config_value=excluded.config_value",
+            (address,),
+        )
+
+
+def get_wallet_address():
+    with sqlite3.connect(DB_FILE) as db:
+        row = db.execute(
+            "SELECT config_value FROM wallet_config WHERE config_key='trc20_address'"
+        ).fetchone()
+    return row[0] if row else None
+
+
+def delete_wallet_address() -> None:
+    with sqlite3.connect(DB_FILE) as db:
+        db.execute(
+            "DELETE FROM wallet_config WHERE config_key='trc20_address'"
+        )
+
+
+def fetch_trc20_usdt_balance(address: str):
+    """Read the confirmed USDT balance from the TRON mainnet via TronGrid."""
+    contract = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
+    params = urllib.parse.urlencode({
+        "contract_address": contract,
+        "only_confirmed": "true",
+    })
+    url = (
+        "https://api.trongrid.io/v1/accounts/"
+        + urllib.parse.quote(address, safe="")
+        + "/trc20/balance?"
+        + params
+    )
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "wallet-monitor-bot/1.0",
+    }
+    api_key = os.getenv("TRONGRID_API_KEY")
+    if api_key:
+        headers["TRON-PRO-API-KEY"] = api_key
+
+    request = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(request, timeout=20) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+
+    if payload.get("success") is False:
+        raise RuntimeError("TRON 查询服务返回失败。")
+
+    data = payload.get("data")
+    if not isinstance(data, list):
+        raise RuntimeError("TRON 查询服务返回的数据格式异常。")
+
+    for item in data:
+        token_info = item.get("token_info") or {}
+        token_address = (
+            token_info.get("address")
+            or item.get("contract_address")
+            or item.get("token_address")
+        )
+        if token_address == contract:
+            raw_balance = item.get("balance")
+            decimals = int(token_info.get("decimals", 6))
+            if raw_balance is None:
+                raise RuntimeError("TRON 返回的 USDT 余额字段缺失。")
+            return Decimal(str(raw_balance)) / (Decimal(10) ** decimals)
+
+    # No matching USDT contract in a valid token-balance response means zero.
+    return Decimal("0")
+
+
+async def bind_wallet(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    chat = update.effective_chat
+    if not message:
+        return
+    if not is_admin(update):
+        await message.reply_text("⛔ 只有机器人管理员可以绑定钱包地址。")
+        return
+    if not chat or chat.type != "private":
+        await message.reply_text("🔒 请私聊机器人使用 /bind，避免地址出现在群组。")
+        return
+    if len(context.args) != 1:
+        await message.reply_text("用法：/bind T开头的TRON钱包地址")
+        return
+
+    address = context.args[0].strip()
+    if not valid_tron_address(address):
+        await message.reply_text("❌ 地址格式或校验码不正确，请检查是否为 TRON 主网地址。")
+        return
+
+    save_wallet_address(address)
+    await message.reply_text(
+        "✅ TRC20 钱包地址绑定成功。\n"
+        f"地址：{address}\n\n"
+        "现在发送 /balance 即可查询 USDT 余额。"
+    )
+
+
+async def wallet_balance(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    chat = update.effective_chat
+    if not message:
+        return
+    if not is_admin(update):
+        await message.reply_text("⛔ 只有机器人管理员可以查询绑定钱包余额。")
+        return
+    if not chat or chat.type != "private":
+        await message.reply_text("🔒 为保护钱包隐私，请私聊机器人发送 /balance。")
+        return
+
+    address = get_wallet_address()
+    if not address:
+        await message.reply_text("尚未绑定钱包。请先发送：/bind 钱包地址")
+        return
+
+    status = await message.reply_text("⏳ 正在查询 TRON 主网已确认的 USDT 余额……")
+    try:
+        balance = await asyncio.to_thread(fetch_trc20_usdt_balance, address)
+        timestamp = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M:%S")
+        await status.edit_text(
+            "💰 TRC20 USDT 钱包余额\n\n"
+            f"余额：{balance:,.6f} USDT\n"
+            f"网络：TRON 主网（TRC20）\n"
+            f"钱包地址：{address}\n"
+            f"查询时间：{timestamp}（北京时间）\n\n"
+            "数据来源：TRON 链上已确认余额"
+        )
+    except Exception as exc:
+        logger.exception("查询 TRC20 USDT 余额失败")
+        await status.edit_text(
+            "❌ 本次余额查询失败，没有使用缓存数据。\n"
+            f"原因：{str(exc)[:250]}"
+        )
+
+
+async def unbind_wallet(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    chat = update.effective_chat
+    if not message:
+        return
+    if not is_admin(update):
+        await message.reply_text("⛔ 只有机器人管理员可以解除钱包绑定。")
+        return
+    if not chat or chat.type != "private":
+        await message.reply_text("🔒 请私聊机器人使用 /unbind。")
+        return
+
+    if not get_wallet_address():
+        await message.reply_text("目前没有绑定钱包地址。")
+        return
+    delete_wallet_address()
+    await message.reply_text("✅ 已解除 TRC20 钱包地址绑定。")
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_message:
         return
@@ -165,7 +331,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "钱包地址监控机器人已启动。\n\n"
         "自动检测群组消息中的 TRON 地址。\n"
         "/stats - 查看本群地址统计\n"
-        "/uu - 查询欧易 C2C 买入 USDT 最低价前10档"
+        "/uu - 查询欧易 C2C 买入 USDT 最低价前10档\n"
+        "/bind 地址 - 管理员绑定 TRC20 钱包（私聊）\n"
+        "/balance - 查询绑定钱包 USDT 余额（私聊）\n"
+        "/unbind - 解除钱包绑定（私聊）"
     )
 
 
@@ -514,6 +683,9 @@ def main() -> None:
     app.add_handler(CommandHandler("groupstats", groupstats))
     app.add_handler(ChatMemberHandler(track_bot_group, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(CommandHandler("uu", okx_c2c))
+    app.add_handler(CommandHandler("bind", bind_wallet))
+    app.add_handler(CommandHandler("balance", wallet_balance))
+    app.add_handler(CommandHandler("unbind", unbind_wallet))
 
     # Plain-text "uu" is supported in groups; other text is scanned for addresses.
     app.add_handler(
