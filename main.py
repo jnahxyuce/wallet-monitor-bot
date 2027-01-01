@@ -24,6 +24,7 @@ from telegram.ext import (
 load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
+ADMIN_USER_ID = 7145541821
 DB_FILE = "wallet_monitor.db"
 OKX_C2C_API = "https://www.okx.com/v3/c2c/tradingOrders/books"
 
@@ -85,6 +86,20 @@ def init_db() -> None:
         db.execute("""
             CREATE INDEX IF NOT EXISTS idx_address_events_group_address
             ON address_events (group_id, address)
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS bot_groups (
+                group_id INTEGER PRIMARY KEY,
+                title TEXT NOT NULL,
+                chat_type TEXT NOT NULL,
+                member_count INTEGER,
+                added_by_id INTEGER,
+                added_by_name TEXT,
+                added_by_username TEXT,
+                added_at TEXT NOT NULL,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                removed_at TEXT
+            )
         """)
 
 
@@ -151,6 +166,150 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/stats - 查看本群地址统计\n"
         "/uu - 查询欧易 C2C 买入 USDT 最低价前10档"
     )
+
+
+def is_admin(update: Update) -> bool:
+    user = update.effective_user
+    return bool(user and user.id == ADMIN_USER_ID)
+
+
+async def groups(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if not message:
+        return
+    if not is_admin(update):
+        await message.reply_text("⛔ 只有机器人管理员可以查看群组名单。")
+        return
+
+    with sqlite3.connect(DB_FILE) as db:
+        rows = db.execute(
+            "SELECT group_id, title, chat_type, member_count, added_by_name, "
+            "added_by_username, added_at FROM bot_groups "
+            "WHERE is_active=1 ORDER BY added_at DESC"
+        ).fetchall()
+
+    if not rows:
+        await message.reply_text("目前还没有记录到已加入的群组。")
+        return
+
+    lines = [f"📋 机器人当前所在群组：{len(rows)} 个", ""]
+    for i, (gid, title, chat_type, members, added_by, username, added_at) in enumerate(rows, 1):
+        actor = added_by or "未知"
+        if username:
+            actor += f" (@{username})"
+        lines.append(
+            f"{i}. {title}\n"
+            f"群组ID：{gid}\n"
+            f"类型：{chat_type}\n"
+            f"群人数：{members if members is not None else '暂不可获取'}\n"
+            f"添加者：{actor}\n"
+            f"添加时间：{added_at}"
+        )
+    text = "\n\n".join(lines)
+    for offset in range(0, len(text), 3900):
+        await message.reply_text(text[offset:offset + 3900])
+
+
+async def groupstats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if not message:
+        return
+    if not is_admin(update):
+        await message.reply_text("⛔ 只有机器人管理员可以查看群组统计。")
+        return
+
+    with sqlite3.connect(DB_FILE) as db:
+        total, active, removed = db.execute(
+            "SELECT COUNT(*), COALESCE(SUM(is_active), 0), "
+            "COALESCE(SUM(CASE WHEN is_active=0 THEN 1 ELSE 0 END), 0) "
+            "FROM bot_groups"
+        ).fetchone()
+        members = db.execute(
+            "SELECT COALESCE(SUM(member_count), 0) FROM bot_groups WHERE is_active=1"
+        ).fetchone()[0]
+
+    await message.reply_text(
+        "📊 机器人群组统计\n"
+        f"累计加入过：{total} 个\n"
+        f"当前所在：{active} 个\n"
+        f"已退出/移除：{removed} 个\n"
+        f"当前群组成员数合计：{members} 人（仅统计可获取的数据）"
+    )
+
+
+async def track_bot_group(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    event = update.my_chat_member
+    if not event:
+        return
+
+    chat = event.chat
+    if chat.type not in ("group", "supergroup"):
+        return
+
+    old_status = event.old_chat_member.status
+    new_status = event.new_chat_member.status
+    active_statuses = ("member", "administrator", "creator")
+    was_active = old_status in active_statuses
+    is_active = new_status in active_statuses
+    if was_active == is_active:
+        return
+
+    now = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M:%S")
+    actor = event.from_user
+    actor_name = actor.full_name if actor else "未知"
+    actor_username = actor.username if actor else None
+
+    if is_active:
+        try:
+            member_count = await context.bot.get_chat_member_count(chat.id)
+        except Exception:
+            member_count = None
+
+        with sqlite3.connect(DB_FILE) as db:
+            db.execute(
+                "INSERT INTO bot_groups "
+                "(group_id, title, chat_type, member_count, added_by_id, "
+                "added_by_name, added_by_username, added_at, is_active, removed_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, NULL) "
+                "ON CONFLICT(group_id) DO UPDATE SET "
+                "title=excluded.title, chat_type=excluded.chat_type, "
+                "member_count=excluded.member_count, added_by_id=excluded.added_by_id, "
+                "added_by_name=excluded.added_by_name, "
+                "added_by_username=excluded.added_by_username, "
+                "added_at=excluded.added_at, is_active=1, removed_at=NULL",
+                (chat.id, chat.title or "未命名群组", chat.type, member_count,
+                 actor.id if actor else None, actor_name, actor_username, now),
+            )
+
+        notice = (
+            "🟢 机器人被添加到新群组\n"
+            f"群组名称：{chat.title or '未命名群组'}\n"
+            f"群组ID：{chat.id}\n"
+            f"群组类型：{'超级群组' if chat.type == 'supergroup' else '普通群组'}\n"
+            f"群组人数：{member_count if member_count is not None else '暂不可获取'}\n"
+            f"添加者：{actor_name}"
+            + (f" (@{actor_username})" if actor_username else "")
+            + f"\n添加者ID：{actor.id if actor else '未知'}\n添加时间：{now}"
+        )
+    else:
+        with sqlite3.connect(DB_FILE) as db:
+            db.execute(
+                "UPDATE bot_groups SET is_active=0, removed_at=? WHERE group_id=?",
+                (now, chat.id),
+            )
+        notice = (
+            "🔴 机器人已离开或被移出群组\n"
+            f"群组名称：{chat.title or '未命名群组'}\n"
+            f"群组ID：{chat.id}\n"
+            f"操作者：{actor_name}"
+            + (f" (@{actor_username})" if actor_username else "")
+            + f"\n时间：{now}"
+        )
+
+    try:
+        await context.bot.send_message(chat_id=ADMIN_USER_ID, text=notice)
+    except Exception:
+        logger.warning("无法向管理员发送群组变更通知；管理员需先私聊机器人发送 /start。")
 
 
 async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -350,6 +509,9 @@ def main() -> None:
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("stats", stats))
+    app.add_handler(CommandHandler("groups", groups))
+    app.add_handler(CommandHandler("groupstats", groupstats))
+    app.add_handler(ChatMemberHandler(track_bot_group, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(CommandHandler("uu", okx_c2c))
 
     # Plain-text "uu" is supported in groups; other text is scanned for addresses.
