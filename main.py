@@ -5,8 +5,6 @@ import sqlite3
 import hashlib
 import logging
 import json
-import html
-import unicodedata
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -268,42 +266,17 @@ async def okx_c2c(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
 
         beijing_time = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M:%S")
-        def display_width(value):
-            return sum(
-                2 if unicodedata.east_asian_width(char) in ("F", "W", "A") else 1
-                for char in value
-            )
-
-        def fit_merchant(value, width=16):
-            value = str(value)
-            result = ""
-            used = 0
-            for char in value:
-                char_width = 2 if unicodedata.east_asian_width(char) in ("F", "W", "A") else 1
-                if used + char_width > width:
-                    break
-                result += char
-                used += char_width
-            return result + " " * (width - used)
-
-        table_lines = [
-            f"{'排名':<4} {'商家':<16} {'单价':>9}",
-            "-" * 33,
+        lines = [
+            f"🕒 北京时间：{beijing_time}",
+            "🟢 欧易 OKX C2C｜买入 USDT",
+            "法币：CNY｜支付方式：不限",
+            "按单价从低到高排列（前10档）",
+            "",
         ]
         for index, (price, merchant) in enumerate(rows, start=1):
-            safe_merchant = fit_merchant(merchant)
-            table_lines.append(f"{index:<4} {safe_merchant} ¥{price:>8.2f}")
+            lines.append(f"{index}. ¥{price:.2f}｜{merchant}")
 
-        header = (
-            f"🕒 北京时间：{beijing_time}\n"
-            "🟢 欧易 OKX C2C｜买入 USDT\n"
-            "法币：CNY｜支付方式：不限\n"
-            "按单价从低到高排列（前10档）"
-        )
-        await message.reply_text(
-            header + "\n<pre>" + html.escape("\n".join(table_lines)) + "</pre>",
-            parse_mode="HTML",
-        )
+        await message.reply_text("\n".join(lines))
     except Exception as exc:
         logger.exception("获取 OKX C2C 报价失败")
         await message.reply_text(
