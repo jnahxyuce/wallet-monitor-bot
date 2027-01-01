@@ -259,7 +259,6 @@ async def okx_c2c(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not message:
         return
 
-    await message.reply_text("正在获取欧易 C2C 最新报价，请稍候……")
     try:
         rows = await asyncio.to_thread(fetch_okx_ads)
         if not rows:
